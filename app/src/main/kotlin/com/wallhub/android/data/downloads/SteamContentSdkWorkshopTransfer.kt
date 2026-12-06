@@ -2,6 +2,8 @@ package com.wallhub.android.data.downloads
 
 import android.util.Log
 import com.wallhub.android.core.model.WALLPAPER_ENGINE_APP_ID
+import com.wallhub.android.data.steam.CmCandidateRotation
+import com.wallhub.android.data.steam.MAX_CM_CANDIDATES
 import io.steamcontent.sdk.TaskEventKind
 import io.steamcontent.sdk.TaskFailure
 import io.steamcontent.sdk.TaskState
@@ -13,6 +15,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
@@ -244,30 +247,45 @@ internal class SteamContentSdkWorkshopTransfer
             control: suspend () -> SteamDownloadControl,
             onProgress: suspend (SteamDownloadProgress) -> Unit,
         ): SteamContentDownloadResult {
-            return try {
-                downloadOnce(target, destinationDirectory, options, control, onProgress)
-            } catch (failure: SteamContentSdkTaskFailureException) {
-                val decision = downloadRecoveryDecision(failure)
-                when (decision) {
-                    DownloadRecoveryDecision.FAIL -> throw failure
-                    DownloadRecoveryDecision.RETRY_DATA_PLANE_ONCE ->
-                        Log.i(TAG, "retrying data plane after transport failure diagnostic=${failure.diagnostic.orEmpty().take(120)}")
-                    DownloadRecoveryDecision.WAIT_FOR_ACCOUNT_SESSION -> {
+            var contentDirectoryRetries = 0
+            var generalRetryUsed = false
+            var afterGeneration: Long? = null
+            while (true) {
+                try {
+                    return downloadOnce(target, destinationDirectory, options, control, onProgress, afterGeneration)
+                } catch (failure: SteamContentSdkTaskFailureException) {
+                    val decision = downloadRecoveryDecision(failure)
+                    if (decision == DownloadRecoveryDecision.FAIL) throw failure
+                    if (failure.ordinal == SDK_TASK_FAILURE_CONTENT_DIRECTORY_UNAVAILABLE) {
+                        // Steam refused the content-server list on this CM. Rebuilding the session on the same
+                        // CM gets the same answer, so each retry moves to the next CM servers in the directory.
+                        if (contentDirectoryRetries >= CONTENT_DIRECTORY_RETRY_DELAYS_MS.size) {
+                            throw contentDirectoryExhausted(failure, contentDirectoryRetries)
+                        }
+                        val waitMs = CONTENT_DIRECTORY_RETRY_DELAYS_MS[contentDirectoryRetries]
+                        contentDirectoryRetries += 1
+                        // downloadOnce already moved the CM window before it reported the session loss.
+                        val offset = CmCandidateRotation.current()
+                        Log.w(
+                            TAG,
+                            "content server list refused; retry=$contentDirectoryRetries cmOffset=$offset " +
+                                "waitMs=$waitMs diagnostic=${failure.diagnostic.orEmpty().take(120)}",
+                        )
+                        onProgress(SteamDownloadProgress(phase = SteamDownloadPhase.RECOVERING_SESSION))
+                        delay(waitMs)
+                        afterGeneration = failure.sessionGeneration
+                        continue
+                    }
+                    if (generalRetryUsed) throw failure
+                    generalRetryUsed = true
+                    if (decision == DownloadRecoveryDecision.WAIT_FOR_ACCOUNT_SESSION) {
                         Log.i(TAG, "waiting for a newer account session after typed generation loss")
                         onProgress(SteamDownloadProgress(phase = SteamDownloadPhase.RECOVERING_SESSION))
+                        afterGeneration = failure.sessionGeneration
+                    } else {
+                        Log.i(TAG, "retrying data plane after transport failure diagnostic=${failure.diagnostic.orEmpty().take(120)}")
+                        afterGeneration = null
                     }
-                }
-                if (decision == DownloadRecoveryDecision.WAIT_FOR_ACCOUNT_SESSION) {
-                    downloadOnce(
-                        target,
-                        destinationDirectory,
-                        options,
-                        control,
-                        onProgress,
-                        afterGeneration = failure.sessionGeneration,
-                    )
-                } else {
-                    downloadOnce(target, destinationDirectory, options, control, onProgress)
                 }
             }
         }
@@ -372,6 +390,11 @@ internal class SteamContentSdkWorkshopTransfer
                                 failure.diagnostic == SESSION_UNAVAILABLE_DIAGNOSTIC
                         )
                     ) {
+                        // Move to other CM servers before the loss report starts the rebuild, so the rebuilt
+                        // session does not connect to the CM that just refused the content-server list.
+                        if (failure.ordinal == SDK_TASK_FAILURE_CONTENT_DIRECTORY_UNAVAILABLE) {
+                            CmCandidateRotation.advance(MAX_CM_CANDIDATES)
+                        }
                         lease.reportSessionLoss()
                     }
                     throw failure.withSessionGeneration(lease.generation)
@@ -710,6 +733,25 @@ private const val DOWNLOAD_NO_PROGRESS_TIMEOUT_NANOS = 45_000_000_000L
 internal const val SDK_TASK_FAILURE_CONTENT_DIRECTORY_UNAVAILABLE = 12L
 internal const val SDK_TASK_FAILURE_MANIFEST_TRANSPORT_UNAVAILABLE = 13L
 
+/** Waits before each content-server-list retry; the size is the retry budget (each retry uses new CMs). */
+private val CONTENT_DIRECTORY_RETRY_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L)
+
+/** The final content-server-list failure, worded so the user knows it is not an ownership problem. */
+private fun contentDirectoryExhausted(
+    failure: SteamContentSdkTaskFailureException,
+    retries: Int,
+): SteamContentSdkTaskFailureException =
+    SteamContentSdkTaskFailureException(
+        ordinal = failure.ordinal,
+        diagnostic = failure.diagnostic,
+        message =
+            "Steam would not give a download server list after ${retries + 1} attempts on different Steam " +
+                "servers. This is not a Wallpaper Engine ownership problem. Turn off enhanced connection, " +
+                "VPN or proxy and try again, or try later." +
+                (failure.diagnostic?.let { " ($it)" } ?: ""),
+        sessionGeneration = failure.sessionGeneration,
+    )
+
 internal enum class DownloadRecoveryDecision {
     WAIT_FOR_ACCOUNT_SESSION,
     RETRY_DATA_PLANE_ONCE,
@@ -784,6 +826,8 @@ private fun sdkFailureName(ordinal: Long): String? =
         TaskFailure.NO_PROGRESS -> "no progress"
         TaskFailure.ABORT_TIMEOUT -> "abort timeout"
         TaskFailure.SESSION_GENERATION_LOST -> "session generation lost"
+        SDK_TASK_FAILURE_CONTENT_DIRECTORY_UNAVAILABLE -> "content server list unavailable"
+        SDK_TASK_FAILURE_MANIFEST_TRANSPORT_UNAVAILABLE -> "manifest transport unavailable"
         else -> "failure $ordinal"
     }
 

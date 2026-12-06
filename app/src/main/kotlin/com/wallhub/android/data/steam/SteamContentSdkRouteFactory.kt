@@ -70,7 +70,9 @@ internal class SteamContentSdkRouteFactory
             // the Steam3 transport would dial Steam directly while the CDN plane used the bridge - one plan
             // with two egresses. Force the transport the loopback route can actually serve.
             val effectiveTransport = if (useBridge) SessionTransportKind.WEBSOCKET else cmTransport
-            val candidates = cmRouteCandidates(directoryCandidates, effectiveTransport) ?: return null
+            val rotation = CmCandidateRotation.current()
+            val candidates = cmRouteCandidates(directoryCandidates, effectiveTransport, rotation) ?: return null
+            if (rotation != 0) Log.i(LOG_TAG, "cm candidates rotated offset=$rotation")
             val bridgeAddress = bridge.proxy.address() as InetSocketAddress
             val bridgeHost = bridgeAddress.address?.hostAddress ?: bridgeAddress.hostString
             val bridgeAuthority = "$bridgeHost:${bridgeAddress.port}"
@@ -167,6 +169,7 @@ internal fun sdkRouteSelection(
 internal fun cmRouteCandidates(
     directoryCandidates: String,
     transport: Int,
+    rotation: Int = 0,
 ): String? {
     val prepared = mutableListOf<String>()
     directoryCandidates.lineSequence().map(String::trim).filter(String::isNotEmpty).forEach { candidate ->
@@ -175,7 +178,29 @@ internal fun cmRouteCandidates(
         val normalized = "${endpoint.first}:$port"
         if (normalized !in prepared) prepared += normalized
     }
-    return prepared.take(MAX_CM_CANDIDATES).joinToString("\n").takeIf(String::isNotBlank)
+    if (prepared.isEmpty()) return null
+    // Rotating the window lets a retry reach CM servers the previous session never tried. Steam's directory
+    // usually returns the same order on every read, so without this a rebuilt session tends to reach the same CM.
+    val start = Math.floorMod(rotation, prepared.size)
+    val rotated = prepared.drop(start) + prepared.take(start)
+    return rotated.take(MAX_CM_CANDIDATES).joinToString("\n").takeIf(String::isNotBlank)
+}
+
+/**
+ * Process-wide offset into Steam's CM directory list.
+ *
+ * A CM server can answer the SteamPipe content-server request (`content_servers`) with EResult 2 (Fail) for
+ * an account it otherwise authenticates. The download path advances this offset after such a refusal so
+ * the next session is opened on different CM servers. The offset is kept after a success, so the app stays
+ * on servers that work.
+ */
+internal object CmCandidateRotation {
+    private val offset = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun current(): Int = offset.get()
+
+    /** Moves the window past the servers just tried and returns the new offset. */
+    fun advance(by: Int = MAX_CM_CANDIDATES): Int = offset.addAndGet(by.coerceAtLeast(1))
 }
 
 private fun parseCmEndpoint(candidate: String): Pair<String, Int>? {
